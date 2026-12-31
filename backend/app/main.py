@@ -2,8 +2,10 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
-import httpx
+import json
 import os
+
+import httpx
 
 app = FastAPI(title="NVIDIA NeMo Chat API", version="1.0.0")
 
@@ -88,6 +90,11 @@ async def chat(request: ChatRequest):
             )
 
 
+def _error_event(message: str) -> str:
+    """An SSE event the client can show instead of a silent stop."""
+    return "data: " + json.dumps({"error": message}) + "\n\n"
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(request: ChatRequest):
     """Stream chat responses from NVIDIA NeMo API"""
@@ -107,18 +114,29 @@ async def chat_stream(request: ChatRequest):
     }
 
     async def event_generator():
+        # A failure here happens after the response has started, so it cannot
+        # become an HTTP status any more: without a final event the client just
+        # sees a stream that stops, with no reason.
         async with httpx.AsyncClient(timeout=60.0) as client:
-            async with client.stream(
-                "POST", NVIDIA_API_URL, headers=headers, json=payload
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data.strip() == "[DONE]":
-                            yield "data: [DONE]\n\n"
-                            break
-                        yield f"data: {data}\n\n"
+            try:
+                async with client.stream(
+                    "POST", NVIDIA_API_URL, headers=headers, json=payload
+                ) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if line.startswith("data: "):
+                            data = line[6:]
+                            if data.strip() == "[DONE]":
+                                yield "data: [DONE]\n\n"
+                                return
+                            yield f"data: {data}\n\n"
+            except httpx.HTTPStatusError as exc:
+                yield _error_event(
+                    f"NVIDIA API error: {exc.response.status_code}"
+                )
+            except Exception as exc:  # network, timeout, decode
+                yield _error_event(f"Stream failed: {exc}")
+            yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
